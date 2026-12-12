@@ -14,7 +14,15 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const JWT_SECRET = process.env.JWT_SECRET || 'smart_wall_paint_secret_key_2026';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('CRITICAL ERROR: JWT_SECRET environment variable is missing in production.');
+  } else {
+    console.warn('WARNING: JWT_SECRET not set. Using dev default.');
+  }
+}
+const secretKey = JWT_SECRET || 'dev_secret_key_smart_wall_paint';
 const PORT = process.env.PORT || 3000;
 
 // Ensure upload directory exists
@@ -32,7 +40,19 @@ const storage = multer.diskStorage({
     cb(null, uniqueSuffix + '-' + file.originalname.replace(/\s+/g, '_'));
   }
 });
-const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } }); // 10MB limit
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/jpg'];
+    if (allowedTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid file type. Only JPEG, JPG and PNG images are allowed.'));
+    }
+  }
+});
 
 async function startServer() {
   const app = express();
@@ -40,20 +60,29 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
   app.use('/uploads', express.static(uploadDir));
 
-  // Connect to MongoDB or setup mock fallback
+  // Connect to MongoDB
   let isMongoConnected = false;
   const mongoUri = process.env.MONGODB_URI;
+  if (!mongoUri && process.env.NODE_ENV === 'production') {
+    throw new Error('CRITICAL ERROR: MONGODB_URI environment variable is missing in production.');
+  }
+
   if (mongoUri) {
     try {
       await mongoose.connect(mongoUri);
       isMongoConnected = true;
       console.log('Connected to MongoDB Atlas successfully.');
     } catch (err) {
-      console.warn('MongoDB connection failed, falling back to local memory store:', err);
+      console.error('MongoDB connection failed:', err);
+      if (process.env.NODE_ENV === 'production') {
+        throw err;
+      }
     }
+  } else {
+    console.warn('WARNING: MONGODB_URI not provided. Database operations may fail if persistence is required.');
   }
 
-  // Define Mongoose Schemas & Models (or fallback in-memory store)
+  // Define Mongoose Schemas & Models
   const userSchema = new mongoose.Schema({
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
@@ -105,7 +134,7 @@ async function startServer() {
   const Pattern = mongoose.models.Pattern || mongoose.model('Pattern', patternSchema);
   const Favorite = mongoose.models.Favorite || mongoose.model('Favorite', favoriteSchema);
 
-  // Seed default colors & patterns if empty
+  // Seed default colors, patterns & environment-based admin account if empty
   async function seedDefaults() {
     try {
       const colorCount = await Color.countDocuments();
@@ -133,20 +162,23 @@ async function startServer() {
           { name: 'Classic Brick Veneer', description: 'Rustic exposed brick pattern', category: 'Industrial', imageUrl: 'https://images.unsplash.com/photo-1513694203232-719a280e022f?w=600' }
         ]);
       }
-      // Ensure admin account exists
-      const adminExists = await User.findOne({ email: 'admin@wallpaint.com' });
+
+      // Ensure environment-based admin account exists
+      const adminEmail = process.env.ADMIN_EMAIL || 'admin@wallpaint.com';
+      const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+      const adminExists = await User.findOne({ email: adminEmail });
       if (!adminExists) {
-        const hashedPassword = await bcrypt.hash('admin123', 10);
+        const hashedPassword = await bcrypt.hash(adminPassword, 10);
         await User.create({
-          name: 'System Admin',
-          email: 'admin@wallpaint.com',
+          name: 'System Administrator',
+          email: adminEmail,
           passwordHash: hashedPassword,
           role: 'admin',
           isActive: true
         });
       }
     } catch (e) {
-      console.log('Seeding info:', e);
+      console.error('Seeding error:', e);
     }
   }
 
@@ -159,7 +191,7 @@ async function startServer() {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
     if (!token) return res.status(401).json({ error: 'Access token required' });
-    jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
+    jwt.verify(token, secretKey, (err: any, user: any) => {
       if (err) return res.status(403).json({ error: 'Invalid or expired token' });
       req.user = user;
       next();
@@ -182,13 +214,16 @@ async function startServer() {
       if (!name || !email || !password) {
         return res.status(400).json({ error: 'All fields are required' });
       }
+      if (!isMongoConnected) {
+        return res.status(503).json({ error: 'Database connection not available. Please try again later.' });
+      }
       const existing = await User.findOne({ email });
       if (existing) {
         return res.status(400).json({ error: 'Email already registered' });
       }
       const passwordHash = await bcrypt.hash(password, 10);
       const user = await User.create({ name, email, passwordHash, role: 'user' });
-      const token = jwt.sign({ userId: user._id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+      const token = jwt.sign({ userId: user._id, email: user.email, role: user.role }, secretKey, { expiresIn: '7d' });
       res.status(201).json({
         token,
         user: { id: user._id, name: user.name, email: user.email, role: user.role }
@@ -202,6 +237,9 @@ async function startServer() {
   app.post('/api/auth/login', async (req, res) => {
     try {
       const { email, password } = req.body;
+      if (!isMongoConnected) {
+        return res.status(503).json({ error: 'Database connection not available.' });
+      }
       const user = await User.findOne({ email });
       if (!user) {
         return res.status(400).json({ error: 'Invalid email or password' });
@@ -213,7 +251,7 @@ async function startServer() {
       if (!user.isActive) {
         return res.status(403).json({ error: 'Account has been deactivated' });
       }
-      const token = jwt.sign({ userId: user._id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+      const token = jwt.sign({ userId: user._id, email: user.email, role: user.role }, secretKey, { expiresIn: '7d' });
       res.json({
         token,
         user: { id: user._id, name: user.name, email: user.email, role: user.role }
@@ -226,6 +264,7 @@ async function startServer() {
   // Get current user
   app.get('/api/auth/me', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const user = await User.findById(req.user.userId).select('-passwordHash');
       if (!user) return res.status(404).json({ error: 'User not found' });
       res.json(user);
@@ -234,10 +273,10 @@ async function startServer() {
     }
   });
 
-  // Upload room photo or final image
+  // Upload room photo
   app.post('/api/uploads/room', authenticateToken, upload.single('image'), (req: any, res) => {
     if (!req.file) {
-      return res.status(400).json({ error: 'No image file uploaded' });
+      return res.status(400).json({ error: 'No image file uploaded or invalid file format' });
     }
     const imageUrl = `/uploads/${req.file.filename}`;
     res.json({ imageUrl, filename: req.file.filename });
@@ -246,6 +285,7 @@ async function startServer() {
   // Projects CRUD
   app.get('/api/projects', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.json([]);
       const filter = req.user.role === 'admin' ? {} : { userId: req.user.userId };
       const projects = await Project.find(filter).sort({ updatedAt: -1 });
       res.json(projects);
@@ -256,6 +296,7 @@ async function startServer() {
 
   app.post('/api/projects', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable for saving project' });
       const { projectName, originalImage, finalImage, wallSelections, appliedColors, finishSettings, patterns } = req.body;
       const project = await Project.create({
         userId: req.user.userId,
@@ -275,6 +316,7 @@ async function startServer() {
 
   app.get('/api/projects/:id', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const project = await Project.findById(req.params.id);
       if (!project) return res.status(404).json({ error: 'Project not found' });
       if (req.user.role !== 'admin' && project.userId.toString() !== req.user.userId) {
@@ -288,6 +330,7 @@ async function startServer() {
 
   app.put('/api/projects/:id', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const project = await Project.findById(req.params.id);
       if (!project) return res.status(404).json({ error: 'Project not found' });
       if (req.user.role !== 'admin' && project.userId.toString() !== req.user.userId) {
@@ -303,6 +346,7 @@ async function startServer() {
 
   app.delete('/api/projects/:id', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const project = await Project.findById(req.params.id);
       if (!project) return res.status(404).json({ error: 'Project not found' });
       if (req.user.role !== 'admin' && project.userId.toString() !== req.user.userId) {
@@ -318,6 +362,7 @@ async function startServer() {
   // Colors API
   app.get('/api/colors', async (req, res) => {
     try {
+      if (!isMongoConnected) return res.json([]);
       const colors = await Color.find({ isActive: true });
       res.json(colors);
     } catch (err: any) {
@@ -327,6 +372,7 @@ async function startServer() {
 
   app.post('/api/colors', authenticateToken, requireAdmin, async (req, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const { name, hexCode, rgbCode, category, finishTypes } = req.body;
       const color = await Color.create({ name, hexCode, rgbCode, category, finishTypes });
       res.status(201).json(color);
@@ -337,6 +383,7 @@ async function startServer() {
 
   app.put('/api/colors/:id', authenticateToken, requireAdmin, async (req, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const updated = await Color.findByIdAndUpdate(req.params.id, req.body, { new: true });
       res.json(updated);
     } catch (err: any) {
@@ -346,6 +393,7 @@ async function startServer() {
 
   app.delete('/api/colors/:id', authenticateToken, requireAdmin, async (req, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       await Color.findByIdAndUpdate(req.params.id, { isActive: false });
       res.json({ message: 'Color deactivated successfully' });
     } catch (err: any) {
@@ -356,17 +404,9 @@ async function startServer() {
   // Patterns API
   app.get('/api/patterns', async (req, res) => {
     try {
+      if (!isMongoConnected) return res.json([]);
       const patterns = await Pattern.find({ isActive: true });
       res.json(patterns);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  app.post('/api/patterns', authenticateToken, requireAdmin, async (req, res) => {
-    try {
-      const pattern = await Pattern.create(req.body);
-      res.status(201).json(pattern);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -375,6 +415,7 @@ async function startServer() {
   // Favorites API
   app.get('/api/favorites', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.json({ colorIds: [], patternIds: [] });
       let fav = await Favorite.findOne({ userId: req.user.userId }).populate('colorIds').populate('patternIds');
       if (!fav) {
         fav = await Favorite.create({ userId: req.user.userId, colorIds: [], patternIds: [] });
@@ -387,6 +428,7 @@ async function startServer() {
 
   app.post('/api/favorites', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const { colorId, patternId } = req.body;
       let fav = await Favorite.findOne({ userId: req.user.userId });
       if (!fav) {
@@ -407,6 +449,7 @@ async function startServer() {
 
   app.delete('/api/favorites', authenticateToken, async (req: any, res) => {
     try {
+      if (!isMongoConnected) return res.status(503).json({ error: 'Database unavailable' });
       const { colorId, patternId } = req.body;
       let fav = await Favorite.findOne({ userId: req.user.userId });
       if (fav) {
@@ -427,6 +470,7 @@ async function startServer() {
   // Admin Dashboard API
   app.get('/api/admin/dashboard', authenticateToken, requireAdmin, async (req, res) => {
     try {
+      if (!isMongoConnected) return res.json({ totalUsers: 0, totalProjects: 0, totalColors: 0, recentProjects: [] });
       const totalUsers = await User.countDocuments();
       const totalProjects = await Project.countDocuments();
       const totalColors = await Color.countDocuments({ isActive: true });
@@ -444,6 +488,7 @@ async function startServer() {
 
   app.get('/api/admin/users', authenticateToken, requireAdmin, async (req, res) => {
     try {
+      if (!isMongoConnected) return res.json([]);
       const users = await User.find().select('-passwordHash').sort({ createdAt: -1 });
       res.json(users);
     } catch (err: any) {
@@ -451,7 +496,7 @@ async function startServer() {
     }
   });
 
-  // Vite middleware in development
+  // Vite middleware in development or static serving in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
@@ -460,14 +505,15 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
     app.get('*', (req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`Smart Wall Paint Visualizer server running on port ${PORT}`);
+    console.log(`Smart Wall Paint Visualizer server running on port ${PORT} [${isProd ? 'Production' : 'Development'}]`);
   });
 }
 
